@@ -1,0 +1,5 @@
+secrets/
+storage_data/
+__pycache__/
+*.pyc
+key.pem
