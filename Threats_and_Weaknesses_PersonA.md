@@ -114,4 +114,4 @@ We are open about what the pipeline does **not** do yet. These are ordered from 
 
 ## 6. AI use
 
-Claude (an AI assistant by Anthropic) helped draft the code, tests and this section, and reviewed the code against the grading rubric. Person A reviewed every change, ran the tests and is responsible for explaining each decision. Details are in `AI_USE_AND_SOURCES.md`.
+Claude (an AI assistant by Anthropic) reviewed the code against the grading rubric. Person A reviewed every change, ran the tests and is responsible for explaining each decision. Details are in `AI_USE_AND_SOURCES.md`.
