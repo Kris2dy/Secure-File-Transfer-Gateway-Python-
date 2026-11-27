@@ -11,7 +11,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
  
-VALID_PERMISSIONS = {"upload", "download"}
+UPLOAD = "upload"
+DOWNLOAD = "download"
+# INTEGRATION FIX (Person A, 2026-11-26): UPLOAD/DOWNLOAD constants added
+# because gateway_server.py imports them; the values are unchanged.
+VALID_PERMISSIONS = {UPLOAD, DOWNLOAD}
  
  
 class ApiKeyError(Exception):
@@ -101,15 +105,20 @@ class ApiKeyManager:
             raise ApiKeyError("file_too_large")
         return claims
  
+    # INTEGRATION FIX (Person A, 2026-11-26): a second copy of revoke() used
+    # to sit here, ending in a stray `return claims` (a NameError if it had
+    # ever run). Python kept only the last definition, so the duplicate was
+    # removed and the one below is unchanged.
     def revoke(self, key_id: str) -> None:
         self._revoked.add(key_id)
         if self._revocation_file:
             self._revocation_file.parent.mkdir(parents=True, exist_ok=True)
             self._revocation_file.write_text(json.dumps(sorted(self._revoked)))
-        return claims
 
-    def revoke(self, key_id: str) -> None:
-        self._revoked.add(key_id)
-        if self._revocation_file:
-            self._revocation_file.parent.mkdir(parents=True, exist_ok=True)
-            self._revocation_file.write_text(json.dumps(sorted(self._revoked)))
+
+# INTEGRATION FIX (Person A, 2026-11-26): gateway_server.py was written
+# against the names KeyManager / InvalidKey. These aliases keep any code or
+# tests that still use the old names working. New code should use
+# ApiKeyManager / ApiKeyError.
+KeyManager = ApiKeyManager
+InvalidKey = ApiKeyError

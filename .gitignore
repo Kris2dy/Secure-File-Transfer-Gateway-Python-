@@ -3,3 +3,7 @@ storage_data/
 __pycache__/
 *.pyc
 key.pem
+*.pem
+!cert.pem
+*.partial
+*.sftg

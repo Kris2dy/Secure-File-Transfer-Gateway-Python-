@@ -4,6 +4,13 @@
   POST /api/v1/files/upload     headers: X-API-Key, X-File-Name, [X-Sensitive: true]
   GET  /api/v1/files/download?name=...   headers: X-API-Key
                                 (+ X-Challenge-Id, X-Challenge-Response if sensitive)
+  GET  /api/v1/keys/receipt     -> PEM public key for checking delivery receipts
+                                (added at integration; public, no API key needed)
+
+Integration (Person A, 2026-11-26): files are now encrypted at rest by
+gateway/secure_storage.py (Person A's crypto_pipeline), and an upload returns
+a signed delivery receipt. Every change to this file is marked
+"INTEGRATION FIX" or "INTEGRATION".
 
 Single-threaded on purpose (see risk plan). The storage backend is hidden:
 no response ever contains a filesystem path.
@@ -19,9 +26,15 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from gateway.auth_keys import DOWNLOAD, UPLOAD, InvalidKey, KeyManager, load_or_create_secret
+# INTEGRATION FIX: auth_keys.py defines ApiKeyManager / ApiKeyError (the old
+# names KeyManager / InvalidKey did not exist, so this import crashed).
+from gateway.auth_keys import DOWNLOAD, UPLOAD, ApiKeyError, ApiKeyManager, load_or_create_secret
 from gateway.rate_limiter import FailureLockout, RateLimiter
 from gateway.two_factor import TwoFactor, UserStore
+# INTEGRATION: encrypted storage built on Person A's crypto pipeline.
+from crypto_pipeline import rsa_keys
+from crypto_pipeline.errors import CryptoPipelineError
+from gateway.secure_storage import EncryptedLocalStorage, load_or_create_private_key
 
 log = logging.getLogger("gateway")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")  # blocks ../ and slashes
@@ -42,32 +55,19 @@ class GatewayConfig:
     requests_per_min: int = 120
 
 
-class LocalStorage:
-    """Stand-in storage module. Integration point: call Shania's
-    encrypt function on `data` before writing, decrypt after reading."""
-
-    def __init__(self, root):
-        self.root = Path(root)
-        for sub in ("normal", "sensitive"):
-            (self.root / sub).mkdir(parents=True, exist_ok=True)
-
-    def save(self, name: str, data: bytes, sensitive: bool) -> None:
-        (self.root / ("sensitive" if sensitive else "normal") / name).write_bytes(data)
-
-    def find(self, name: str):
-        for sub in ("sensitive", "normal"):
-            p = self.root / sub / name
-            if p.is_file():
-                return p.read_bytes(), sub == "sensitive"
-        return None
+# INTEGRATION: the plaintext LocalStorage stand-in that used to be here is
+# replaced by EncryptedLocalStorage (gateway/secure_storage.py). It keeps the
+# same folder layout and save()/find() names; files are stored as AES-256-CBC
+# + HMAC containers and checked on every read. The alias keeps the old name.
+LocalStorage = EncryptedLocalStorage
 
 
 @dataclass
 class GatewayState:
     cfg: GatewayConfig
-    keys: KeyManager
+    keys: ApiKeyManager
     twofa: TwoFactor
-    storage: LocalStorage
+    storage: EncryptedLocalStorage
     ip_limiter: RateLimiter
     upload_limiter: RateLimiter
     download_limiter: RateLimiter
@@ -78,9 +78,17 @@ def build_state(cfg: GatewayConfig) -> GatewayState:
     sd = Path(cfg.secrets_dir)
     return GatewayState(
         cfg=cfg,
-        keys=KeyManager(load_or_create_secret(sd / "server_secret.key")),
+        # INTEGRATION FIX: ApiKeyManager (was KeyManager). Revocations persist.
+        keys=ApiKeyManager(load_or_create_secret(sd / "server_secret.key"),
+                           revocation_file=sd / "revoked_keys.json"),
         twofa=TwoFactor(UserStore(sd / "users.json")),
-        storage=LocalStorage(cfg.storage_dir),
+        # INTEGRATION: persistent RSA keys in secrets/ (git-ignored), created
+        # on first run. Losing storage_rsa.pem means stored files can no
+        # longer be decrypted, so back it up like any other secret.
+        storage=EncryptedLocalStorage(
+            cfg.storage_dir,
+            storage_key=load_or_create_private_key(sd / "storage_rsa.pem"),
+            signing_key=load_or_create_private_key(sd / "gateway_signing_rsa.pem")),
         ip_limiter=RateLimiter(cfg.requests_per_min, 60),
         upload_limiter=RateLimiter(cfg.uploads_per_min, 60),
         download_limiter=RateLimiter(cfg.downloads_per_min, 60),
@@ -130,11 +138,12 @@ class Handler(BaseHTTPRequestHandler):
         token = self.headers.get("X-API-Key", "")
         try:
             info = self.st.keys.verify(token)
-        except InvalidKey:
+        except ApiKeyError:  # INTEGRATION FIX: was InvalidKey
             self.st.lockout.record_failure(f"ip:{self.ip}")
             self._json(401, {"error": "invalid API key"})
             return None
-        if scope not in info.scopes:
+        # INTEGRATION FIX: KeyClaims has .permissions (there was no .scopes)
+        if scope not in info.permissions:
             self._json(403, {"error": "key lacks required permission"})
             return None
         return info
@@ -175,6 +184,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if url.path == "/api/v1/files/download":
             self._download(parse_qs(url.query))
+        elif url.path == "/api/v1/keys/receipt":  # INTEGRATION
+            self._receipt_key()
         else:
             self._json(404, {"error": "not found"})
 
@@ -213,13 +224,21 @@ class Handler(BaseHTTPRequestHandler):
         name = self.headers.get("X-File-Name", "")
         if not NAME_RE.match(name):
             return self._json(400, {"error": "invalid X-File-Name"})
-        data = self._read_body(min(self.st.cfg.max_body, info.max_size))
+        # INTEGRATION FIX: KeyClaims has .max_file_size (there was no .max_size)
+        data = self._read_body(min(self.st.cfg.max_body, info.max_file_size))
         if data is None:
             return
         sensitive = self.headers.get("X-Sensitive", "").lower() == "true"
-        self.st.storage.save(name, data, sensitive)  # <- forward to storage module
+        # INTEGRATION: storage encrypts, re-verifies and signs a receipt.
+        try:
+            stored = self.st.storage.save(name, data, sensitive)
+        except (CryptoPipelineError, OSError):
+            log.exception("storage failed for upload %r", name)
+            return self._json(500, {"error": "storage failed"})
         self._json(201, {"status": "stored", "name": name, "size": len(data),
-                         "sha256": hashlib.sha256(data).hexdigest()})
+                         "sha256": hashlib.sha256(data).hexdigest(),
+                         "transfer_id": stored.transfer_id,
+                         "receipt": stored.receipt})
 
     def _download(self, query):
         info = self._authenticate(DOWNLOAD)
@@ -230,18 +249,36 @@ class Handler(BaseHTTPRequestHandler):
         name = (query.get("name") or [""])[0]
         if not NAME_RE.match(name):
             return self._json(400, {"error": "invalid name"})
-        found = self.st.storage.find(name)
-        if found is None:
+        # INTEGRATION: look up sensitivity first and run 2FA BEFORE decrypting,
+        # so a request without the second factor never makes plaintext exist.
+        sensitive = self.st.storage.locate(name)
+        if sensitive is None:
             return self._json(404, {"error": "file not found"})
-        data, sensitive = found
         if sensitive:
             cid = self.headers.get("X-Challenge-Id", "")
             resp = self.headers.get("X-Challenge-Response", "")
             if self.st.twofa.finish(cid, resp) is None:
                 self.st.lockout.record_failure(f"ip:{self.ip}")
                 return self._json(401, {"error": "second factor required or failed"})
+        # INTEGRATION: decrypt + verify (HMAC per chunk, SHA-256, gateway
+        # signature, filename). Tampered files are refused, never served.
+        try:
+            found = self.st.storage.find(name)
+        except CryptoPipelineError as exc:
+            log.warning("integrity check failed for %r: %s", name, exc)
+            return self._json(500, {"error": "stored file failed integrity check"})
+        if found is None:
+            return self._json(404, {"error": "file not found"})
+        data, _ = found
         self._send(200, data, "application/octet-stream",
                    {"X-Content-SHA256": hashlib.sha256(data).hexdigest()})
+
+    def _receipt_key(self):
+        """INTEGRATION: public key for verifying delivery receipts. Served
+        over the same TLS connection, so its authenticity rests on the
+        gateway's TLS certificate."""
+        pem = rsa_keys.public_key_to_pem(self.st.storage.receipt_public_key)
+        self._send(200, pem, "application/x-pem-file")
 
 
 class GatewayServer(HTTPServer):
