@@ -4,7 +4,7 @@
     python -m gateway.demo_end_to_end --pause    # waits for Enter between steps
     python -m gateway.demo_end_to_end --keep     # keep the temp folder to show it
 
-It starts the real TLS gateway (Person B) with encrypted storage (Person A)
+It starts the real TLS gateway with encrypted storage
 on localhost in a temp folder, then plays a client through:
 
   1. TLS connection with certificate checking
@@ -13,10 +13,11 @@ on localhost in a temp folder, then plays a client through:
   4. Download -> HMAC + SHA-256 + signature checked -> plaintext
   5. Sensitive file: password (factor 1) + key-file challenge (factor 2)
   6. Attacks that must fail: bad/under-privileged keys, path traversal,
-     replayed 2FA challenge, tampered and swapped files at rest
+     replayed 2FA challenge, tampered and swapped files at rest,
+     upload flooding (rate limit) and password guessing (lockout)
 
 Nothing here touches the real secrets/ or storage_data/ folders.
-Added by Person A at integration (2026-11-26).
+
 """
 import argparse
 import hashlib
@@ -172,6 +173,31 @@ def main():
         d = c.download(gw.download_key, "notes.txt")
         show("GET notes.txt (really payroll's container)", d)
         expect(d.status == 500, "signed filename in the header stops the swap (no 2FA bypass)")
+
+        # ----------------------------------------------
+        step("Attack 5: upload flood (limit: 5 uploads / minute per key and IP)")
+        gw.state.upload_limiter.reset()   # fresh counters so the video shows all 5
+        codes = []
+        for i in range(6):
+            r = c.upload(gw.upload_key, f"spam{i}.txt", b"spam")
+            codes.append(r.status)
+            if r.status == 429:
+                print(f"  upload spam{i}.txt: {RED}HTTP 429{END}  "
+                      f"Retry-After: {r.headers.get('retry-after')} s")
+                break
+            print(f"  upload spam{i}.txt: {GREEN}HTTP {r.status}{END}")
+        expect(codes == [201] * 5 + [429], "6th upload inside a minute is refused with 429")
+
+        step("Attack 6: password guessing -> lockout")
+        gw.state.lockout.reset()          # earlier attacks already counted failures
+        for i in range(6):
+            r = c.login(gw.username, f"guess-{i}")
+            show(f"login attempt {i + 1} with a wrong password", r)
+            if r.status == 429:
+                break
+        r = c.login(gw.username, gw.password)
+        show("login with the CORRECT password during lockout", r)
+        expect(r.status == 429, "after 5 failures the IP is locked out for 60 s")
 
         print(f"\n{GREEN}{BOLD}All checks passed.{END}")
     finally:
