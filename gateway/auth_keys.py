@@ -61,8 +61,21 @@ class ApiKeyManager:
         self._secret = secret
         self._revocation_file = Path(revocation_file) if revocation_file else None
         self._revoked = set()
-        if self._revocation_file and self._revocation_file.exists():
-            self._revoked = set(json.loads(self._revocation_file.read_text()))
+        self._revocation_mtime = None
+        self._reload_revocations()
+
+    def _reload_revocations(self) -> None:
+        """Person B fix: re-read the revocation list when the file changes, so
+        `python -m gateway.admin revoke` takes effect on a RUNNING gateway
+        (before, the list was only read at start-up and a revoked key kept
+        working until restart)."""
+        f = self._revocation_file
+        if not f or not f.exists():
+            return
+        mtime = f.stat().st_mtime_ns
+        if mtime != self._revocation_mtime:
+            self._revoked |= set(json.loads(f.read_text()))
+            self._revocation_mtime = mtime
  
     def _sign(self, payload: str) -> str:
         return hmac.new(self._secret, payload.encode(), hashlib.sha256).hexdigest()
@@ -97,6 +110,7 @@ class ApiKeyManager:
             raise ApiKeyError("malformed") from None
         if time.time() >= claims.expires_at:
             raise ApiKeyError("expired")
+        self._reload_revocations()
         if claims.key_id in self._revoked:
             raise ApiKeyError("revoked")
         if required_permission is not None and required_permission not in claims.permissions:
@@ -105,20 +119,15 @@ class ApiKeyManager:
             raise ApiKeyError("file_too_large")
         return claims
  
-    # INTEGRATION FIX (Person A, 2026-11-26): a second copy of revoke() used
-    # to sit here, ending in a stray `return claims` (a NameError if it had
-    # ever run). Python kept only the last definition, so the duplicate was
-    # removed and the one below is unchanged.
+
     def revoke(self, key_id: str) -> None:
+        self._reload_revocations()  # don't drop ids revoked by another process
         self._revoked.add(key_id)
         if self._revocation_file:
             self._revocation_file.parent.mkdir(parents=True, exist_ok=True)
             self._revocation_file.write_text(json.dumps(sorted(self._revoked)))
+            self._revocation_mtime = self._revocation_file.stat().st_mtime_ns
 
 
-# INTEGRATION FIX (Person A, 2026-11-26): gateway_server.py was written
-# against the names KeyManager / InvalidKey. These aliases keep any code or
-# tests that still use the old names working. New code should use
-# ApiKeyManager / ApiKeyError.
 KeyManager = ApiKeyManager
 InvalidKey = ApiKeyError
