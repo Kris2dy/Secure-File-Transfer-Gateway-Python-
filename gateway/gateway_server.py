@@ -2,10 +2,8 @@
 
   POST /api/v1/auth/challenge   {"username","password"} -> {"challenge_id","challenge"}
   POST /api/v1/files/upload     headers: X-API-Key, X-File-Name, [X-Sensitive: true]
-  GET  /api/v1/files/download?name=...   headers: X-API-Key
-                                (+ X-Challenge-Id, X-Challenge-Response if sensitive)
-  GET  /api/v1/keys/receipt     -> PEM public key for checking delivery receipts
-                                (added at integration; public, no API key needed)
+  GET  /api/v1/files/download?name=...   headers: X-API-Key(+ X-Challenge-Id, X-Challenge-Response if sensitive)
+  GET  /api/v1/keys/receipt     -> PEM public key for checking delivery receipts(added at integration; public, no API key needed)
 
 Integration (Person A, 2026-11-26): files are now encrypted at rest by
 gateway/secure_storage.py (Person A's crypto_pipeline), and an upload returns
@@ -204,8 +202,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             req = json.loads(body)
             user, pw = req["username"], req["password"]
-            assert isinstance(user, str) and isinstance(pw, str)
         except Exception:
+            user = pw = None
+        # Person B hardening: explicit type check (an `assert` here would be
+        # stripped when Python runs with -O, letting non-strings through).
+        if not (isinstance(user, str) and isinstance(pw, str)) or len(user) > 64:
             return self._json(400, {"error": "expected JSON with username and password"})
         result = self.st.twofa.begin(user, pw)
         if result is None:
@@ -244,7 +245,10 @@ class Handler(BaseHTTPRequestHandler):
         info = self._authenticate(DOWNLOAD)
         if not info:
             return
-        if not (self._throttle(self.st.download_limiter, f"key:{info.key_id}")):
+        # Person B hardening: throttle per key AND per IP, same as uploads, so
+        # one client cannot dodge the limit by rotating through several keys.
+        if not (self._throttle(self.st.download_limiter, f"key:{info.key_id}")
+                and self._throttle(self.st.download_limiter, f"ip:{self.ip}")):
             return
         name = (query.get("name") or [""])[0]
         if not NAME_RE.match(name):
