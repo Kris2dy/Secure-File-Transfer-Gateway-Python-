@@ -1,6 +1,7 @@
 # AI Use Disclosure and Sources (Person A)
 
-*Edit this to match how you actually used the code before you submit it.*
+Shania: I used Claude (Anthropic), an AI assistant, throughout my part of the project. It helped me find an open-source AES project on GitHub and confirm that its MIT license allowed us to build on it. It then drafted the crypto_pipeline code that extends that project (AES-256-CBC encryption, per-chunk HMAC integrity checks, RSA-OAEP key wrapping and RSA-PSS signed receipts), along with the unit tests, the demo script and the design notes. I also used it to explain concepts I found difficult, to find and debug errors, and to review the code against the project rubric. I ran the tests and the demo, reviewed the final code, and made sure I can explain how each part works. I take full responsibility for the final code and for this report.
+Sam: I used Claude, an AI assistant made by Anthropic, as a development and writing aid during this project. On the gateway side, it helped draft and review code for the TLS server, API key management, rate limiting and two-factor authentication. It also helped write additional unit tests and the admin command-line tool. I reviewed, tested and edited all AI-assisted work, confirmed that all 114 tests and the end-to-end demo pass, and take full responsibility for the final code and report.
 
 ## AI use
 
